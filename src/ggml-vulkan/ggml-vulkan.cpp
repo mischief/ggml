@@ -300,9 +300,17 @@ size_t vk_tensor_offset(const ggml_tensor * tensor) {
     return (uint8_t *) tensor->data - (uint8_t *) vk_ptr_base;
 }
 
+// Pinned host memory that ops on the device read in place, over PCIe, as on a
+// UMA device. See ggml_backend_vk_host_read_buffer_type.
+static struct ggml_backend_buffer_type vk_host_read_buft;
+
+static bool ggml_vk_is_host_read(const ggml_tensor * t) {
+    return t != nullptr && t->buffer != nullptr && t->buffer->buft == &vk_host_read_buft;
+}
+
 static size_t ggml_vk_tensor_buffer_offset(const vk_device & device, const ggml_tensor * t) {
     // vk_tensor_offset() is relative to vk_ptr_base, but mapped host tensors need an offset relative to their Vulkan buffer.
-    if (device->uma) {
+    if (device->uma || ggml_vk_is_host_read(t)) {
         vk_buffer buf = nullptr;
         size_t off = 0;
         ggml_vk_host_get(device, t->data, buf, off);
@@ -7001,7 +7009,7 @@ vk_subbuffer ggml_vk_tensor_subbuffer(
 
     vk_buffer buffer = nullptr;
     size_t offset = 0;
-    if (ctx->device->uma) {
+    if (ctx->device->uma || ggml_vk_is_host_read(tensor)) {
         ggml_vk_host_get(ctx->device, tensor->data, buffer, offset);
     }
     if (!buffer) {
@@ -7938,7 +7946,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     bool src0_uma = false;
     bool src1_uma = false;
 
-    if (ctx->device->uma) {
+    if (ctx->device->uma || ggml_vk_is_host_read(src0)) {
         ggml_vk_host_get(ctx->device, src0->data, d_Qx, qx_buf_offset);
         ggml_vk_host_get(ctx->device, src1->data, d_Qy, qy_buf_offset);
         src0_uma = d_Qx != nullptr;
@@ -9314,7 +9322,7 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     bool src0_uma = false;
     bool src1_uma = false;
 
-    if (ctx->device->uma) {
+    if (ctx->device->uma || ggml_vk_is_host_read(src0)) {
         ggml_vk_host_get(ctx->device, src0->data, d_Qx, qx_buf_offset);
         ggml_vk_host_get(ctx->device, src1->data, d_Qy, qy_buf_offset);
         src0_uma = d_Qx != nullptr;
@@ -15029,6 +15037,81 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
     }
 }
 
+// Custom ops with a shader, see ggml_backend_vk_register_custom.
+static std::mutex vk_custom_mutex;
+static std::unordered_map<ggml_custom_op_t, ggml_vk_custom_op> vk_custom_ops;
+static std::map<std::pair<const vk_device_struct *, ggml_custom_op_t>, vk_pipeline> vk_custom_pipelines;
+
+void ggml_backend_vk_register_custom(ggml_custom_op_t fun, const struct ggml_vk_custom_op * op) {
+    std::lock_guard<std::mutex> guard(vk_custom_mutex);
+    vk_custom_ops[fun] = *op;
+}
+
+static const ggml_vk_custom_op * ggml_vk_custom_find(const ggml_tensor * node) {
+    if (node->op != GGML_OP_CUSTOM) {
+        return nullptr;
+    }
+    const auto * p = (const struct ggml_custom_op_params *) node->op_params;
+    std::lock_guard<std::mutex> guard(vk_custom_mutex);
+    auto it = vk_custom_ops.find(p->fun);
+    return it == vk_custom_ops.end() ? nullptr : &it->second;
+}
+
+static void ggml_vk_custom(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * node) {
+    const ggml_vk_custom_op * op = ggml_vk_custom_find(node);
+    GGML_ASSERT(op != nullptr);
+    const auto * p = (const struct ggml_custom_op_params *) node->op_params;
+
+    uint32_t n_src = 0;
+    while (n_src < GGML_MAX_SRC && node->src[n_src] != nullptr) {
+        n_src++;
+    }
+    const uint32_t n_bind = n_src + 1;
+    GGML_ASSERT(n_bind <= 8 && op->push_size % 4 == 0);
+
+    vk_pipeline pipeline;
+    {
+        std::lock_guard<std::mutex> guard(vk_custom_mutex);
+        vk_pipeline & pl = vk_custom_pipelines[{ ctx->device.get(), p->fun }];
+        if (!pl) {
+            pl = std::make_shared<vk_pipeline_struct>();
+            pl->name = "custom";
+            pl->parameter_count = n_bind;
+            pl->push_constant_size = op->push_size + 4 * n_bind;
+            pl->wg_denoms = { op->wg_denoms[0], op->wg_denoms[1], op->wg_denoms[2] };
+            pl->align = 1;
+            pl->initialized = true;
+            ggml_vk_create_pipeline_func(ctx->device, pl, op->spv_size, op->spv, "main", n_bind,
+                                         pl->wg_denoms, {}, false, false, 0);
+        }
+        GGML_ASSERT(pl->parameter_count == n_bind);
+        pipeline = pl;
+    }
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    std::vector<uint32_t> push(op->push_size / 4 + n_bind, 0);
+    uint32_t elements[3] = { 1, 1, 1 };
+    op->setup(node, push.data(), elements);
+
+    vk_subbuffer b[8];
+    for (uint32_t i = 0; i < n_bind; i++) {
+        const ggml_tensor * t = i < n_src ? node->src[i] : node;
+        b[i] = ggml_vk_tensor_subbuffer(ctx, t, true);
+        push[op->push_size / 4 + i] = (uint32_t) (ggml_vk_tensor_buffer_offset(ctx->device, t) - b[i].offset);
+    }
+    const std::array<uint32_t, 3> el = { elements[0], elements[1], elements[2] };
+    switch (n_bind) {
+        case 1: ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { b[0] }, push, el); break;
+        case 2: ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { b[0], b[1] }, push, el); break;
+        case 3: ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { b[0], b[1], b[2] }, push, el); break;
+        case 4: ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { b[0], b[1], b[2], b[3] }, push, el); break;
+        case 5: ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { b[0], b[1], b[2], b[3], b[4] }, push, el); break;
+        case 6: ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { b[0], b[1], b[2], b[3], b[4], b[5] }, push, el); break;
+        case 7: ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { b[0], b[1], b[2], b[3], b[4], b[5], b[6] }, push, el); break;
+        default: ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7] }, push, el); break;
+    }
+}
+
 bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int node_idx, ggml_tensor *node_begin, int node_idx_begin, bool last_node, bool almost_ready, bool submit){
     ggml_tensor * node = cgraph->nodes[node_idx];
     if (ggml_is_empty(node) || ggml_op_is_empty(node->op) || !node->buffer) {
@@ -15083,11 +15166,18 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             if (unsynced_nodes.size() == 0) {
                 return false;
             }
+            // tensors in host read buffers are read-only weights
+            if (node->buffer->buft->iface.get_name != ggml_backend_vk_buffer_type_name) {
+                return false;
+            }
             auto n_base = vk_tensor_offset(node) + node->view_offs;
             auto n_size = ggml_nbytes(node);
             ggml_backend_vk_buffer_context * a_buf_ctx = (ggml_backend_vk_buffer_context *)node->buffer->context;
             vk_buffer a_buf = a_buf_ctx->dev_buffer;
             for (auto &other : unsynced_nodes) {
+                if (other->buffer->buft->iface.get_name != ggml_backend_vk_buffer_type_name) {
+                    continue;
+                }
                 ggml_backend_vk_buffer_context * o_buf_ctx = (ggml_backend_vk_buffer_context *)other->buffer->context;
                 vk_buffer o_buf = o_buf_ctx->dev_buffer;
                 if (a_buf == o_buf) {
@@ -15561,8 +15651,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
 
     case GGML_OP_CUSTOM:
-        GGML_ASSERT(ggml_vk_is_top_k_rows(node));
-        ggml_vk_top_k_rows(ctx, compute_ctx, node);
+        if (ggml_vk_is_top_k_rows(node)) {
+            ggml_vk_top_k_rows(ctx, compute_ctx, node);
+        } else {
+            ggml_vk_custom(ctx, compute_ctx, node);
+        }
 
         break;
 
@@ -16057,6 +16150,21 @@ ggml_backend_buffer_type_t ggml_backend_vk_host_buffer_type() {
     ggml_vk_get_device(0);
 
     return &ggml_backend_vk_buffer_type_host;
+}
+
+static const char * ggml_backend_vk_host_read_buffer_type_name(ggml_backend_buffer_type_t buft) {
+    return GGML_VK_NAME "_Host_Read";
+
+    UNUSED(buft);
+}
+
+ggml_backend_buffer_type_t ggml_backend_vk_host_read_buffer_type() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        vk_host_read_buft = *ggml_backend_vk_host_buffer_type();
+        vk_host_read_buft.iface.get_name = ggml_backend_vk_host_read_buffer_type_name;
+    });
+    return &vk_host_read_buft;
 }
 
 static const char * ggml_backend_vk_name(ggml_backend_t backend) {
@@ -18991,9 +19099,12 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_CUSTOM:
             {
-                // Only the internal op ggml_internal_top_k_rows. Its builder checks the types, n_group and the grouped
-                // list size.
-                if (!ggml_vk_is_top_k_rows(op) || device->pipeline_top_k_rows[0] == nullptr) {
+                // The internal op ggml_internal_top_k_rows, or a custom op with a registered shader. The builder of
+                // top_k_rows checks the types, n_group and the grouped list size.
+                if (!ggml_vk_is_top_k_rows(op)) {
+                    return ggml_vk_custom_find(op) != nullptr;
+                }
+                if (device->pipeline_top_k_rows[0] == nullptr) {
                     return false;
                 }
                 const ggml_tensor * top_k = op->src[0];
@@ -19139,6 +19250,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
 }
 
 static bool ggml_backend_vk_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+    if (buft == &vk_host_read_buft) {
+        return true;
+    }
     if (buft->iface.get_name != ggml_backend_vk_buffer_type_name) {
         return false;
     }
@@ -19354,6 +19468,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_fusion_set_enabled") == 0) {
         return (void *) ggml_backend_vk_fusion_set_enabled;
+    }
+    if (strcmp(name, "ggml_backend_vk_register_custom") == 0) {
+        return (void *) ggml_backend_vk_register_custom;
+    }
+    if (strcmp(name, "ggml_backend_vk_host_read_buffer_type") == 0) {
+        return (void *) ggml_backend_vk_host_read_buffer_type;
     }
     return nullptr;
 }
