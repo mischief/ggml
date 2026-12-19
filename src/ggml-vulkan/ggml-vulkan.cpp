@@ -17685,8 +17685,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->num_additional_fused_ops = 2;
                 ctx->fused_rms_norm_mode = RMS_NORM_MUL_ROPE;
                 fusion_string = "RMS_NORM_MUL_ROPE";
-                // rope is approximately elementwise - whole rows are done by a single workgroup and it's row-wise
-                op_srcs_fused_elementwise[0] = false;
+                // rope is approximately elementwise - whole rows are done by a single workgroup and it's row-wise.
+                // rms_norm too: a workgroup reads its row into shared memory before rope writes it, so the
+                // output may alias the input exactly.
+                op_srcs_fused_elementwise[0] = true;
                 op_srcs_fused_elementwise[1] = true;
                 op_srcs_fused_elementwise[2] = true;
             } else if (ggml_can_fuse_subgraph(cgraph, i, hc_post_gate_pattern, { i + 3 }) &&
@@ -17858,6 +17860,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                     for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
                         ggml_tensor *src = cgraph->nodes[i + k]->src[s];
                         if (!src || src->op == GGML_OP_NONE) {
+                            continue;
+                        }
+                        // SET_ROWS writes into its src[2] by design.
+                        if (cgraph->nodes[i + k]->op == GGML_OP_SET_ROWS && s == 2) {
                             continue;
                         }
                         if (ggml_vk_tensors_overlap(src, dst, op_srcs_fused_elementwise[k])) {
