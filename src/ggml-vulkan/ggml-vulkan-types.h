@@ -1447,6 +1447,8 @@ struct ggml_backend_vk_context {
     bool fused_topk_moe_scale {};
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
+    // GATED_DELTA_NET, VIEW, CPY: the delta net writes its state to the CPY destination
+    bool fused_gdn_state {};
     bool fused_hc_post_gate {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
