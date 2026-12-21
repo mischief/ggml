@@ -392,6 +392,19 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
         ctx->almost_ready_fence_pending = false;
     }
 
+    // Sleep in waitForFences until the graph finishes. On a Radeon 860M and
+    // an R9700, the spin below gives no more tokens/s and keeps a core busy.
+    // GGML_VK_FENCE_SLEEP=0 selects the spin.
+    static const bool fence_sleep = [] {
+        const char * s = getenv("GGML_VK_FENCE_SLEEP");
+        return s == nullptr || s[0] != '0';
+    }();
+    if (fence_sleep) {
+        VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "fence", ctx->device);
+        ctx->device->device.resetFences({ ctx->fence });
+        return;
+    }
+
     // Spin (w/pause) waiting for the graph to finish executing.
     vk::Result result;
     for (;;) {
