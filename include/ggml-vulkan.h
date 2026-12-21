@@ -30,12 +30,16 @@ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_vk_reg(void);
 // the byte offset of the tensor in its binding (a view can start off the
 // binding alignment). setup also writes the element counts of the
 // dispatch; the workgroup counts are those divided by wg_denoms.
+// extra, when set, gives tensors in pinned host memory of the device
+// (the host buffer type) that bind after dst. They are not sources: the
+// scheduler does not copy them, and the op does not depend on them.
 struct ggml_vk_custom_op {
     const void * spv;
     size_t       spv_size;
     uint32_t     push_size;
     uint32_t     wg_denoms[3];
     void      (* setup)(const struct ggml_tensor * node, void * push, uint32_t elements[3]);
+    int       (* extra)(const struct ggml_tensor * node, const struct ggml_tensor ** out, int max);
 };
 
 // Run the custom ops of fun with a shader on Vulkan devices; the CPU runs

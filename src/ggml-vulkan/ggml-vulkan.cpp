@@ -5204,6 +5204,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         bool shader_float8_extension = false;
         bool workgroup_memory_explicit_layout_support = false;
         bool shader_clock_support = false;
+        bool device_coherent_support = false;
 
         for (const auto& properties : ext_props) {
             if (strcmp("VK_KHR_maintenance4", properties.extensionName) == 0) {
@@ -5259,6 +5260,8 @@ vk_device ggml_vk_get_device(size_t idx) {
             } else if (strcmp("VK_KHR_workgroup_memory_explicit_layout", properties.extensionName) == 0) {
                 workgroup_memory_explicit_layout_support = true;
 #endif
+            } else if (strcmp("VK_AMD_device_coherent_memory", properties.extensionName) == 0) {
+                device_coherent_support = true;
             } else if (strcmp("VK_EXT_memory_priority", properties.extensionName) == 0 &&
                        getenv("GGML_VK_ENABLE_MEMORY_PRIORITY")) {
                 device->memory_priority = true;
@@ -5516,6 +5519,17 @@ vk_device ggml_vk_get_device(size_t idx) {
             last_struct->pNext = (VkBaseOutStructure *)&memory_priority_features;
             last_struct = (VkBaseOutStructure *)&memory_priority_features;
             device_extensions.push_back("VK_EXT_memory_priority");
+        }
+
+        // Uncached host memory, for words that the host and a running shader both poll.
+        VkPhysicalDeviceCoherentMemoryFeaturesAMD coherent_memory_features;
+        coherent_memory_features.pNext = nullptr;
+        coherent_memory_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD;
+        coherent_memory_features.deviceCoherentMemory = VK_FALSE;
+        if (device_coherent_support) {
+            last_struct->pNext = (VkBaseOutStructure *)&coherent_memory_features;
+            last_struct = (VkBaseOutStructure *)&coherent_memory_features;
+            device_extensions.push_back("VK_AMD_device_coherent_memory");
         }
 
         VkPhysicalDeviceSubgroupSizeControlFeaturesEXT subgroup_size_control_features;
@@ -15254,7 +15268,9 @@ static void ggml_vk_custom(ggml_backend_vk_context * ctx, vk_context & subctx, g
     while (n_src < GGML_MAX_SRC && node->src[n_src] != nullptr) {
         n_src++;
     }
-    const uint32_t n_bind = n_src + 1;
+    const ggml_tensor * extra[8];
+    const uint32_t n_extra = op->extra ? (uint32_t) op->extra(node, extra, (int) (8 - n_src - 1)) : 0;
+    const uint32_t n_bind = n_src + 1 + n_extra;
     GGML_ASSERT(n_bind <= 8 && op->push_size % 4 == 0);
 
     vk_pipeline pipeline;
@@ -15282,10 +15298,21 @@ static void ggml_vk_custom(ggml_backend_vk_context * ctx, vk_context & subctx, g
     op->setup(node, push.data(), elements);
 
     vk_subbuffer b[8];
-    for (uint32_t i = 0; i < n_bind; i++) {
+    for (uint32_t i = 0; i < n_src + 1; i++) {
         const ggml_tensor * t = i < n_src ? node->src[i] : node;
         b[i] = ggml_vk_tensor_subbuffer(ctx, t, true);
         push[op->push_size / 4 + i] = (uint32_t) (ggml_vk_tensor_buffer_offset(ctx->device, t) - b[i].offset);
+    }
+    // The extra tensors are in pinned host memory: bind the pinned buffer around each.
+    for (uint32_t i = n_src + 1; i < n_bind; i++) {
+        const ggml_tensor * t = extra[i - n_src - 1];
+        vk_buffer buf = nullptr;
+        size_t off = 0;
+        ggml_vk_host_get(ctx->device, t->data, buf, off);
+        GGML_ASSERT(buf != nullptr && "custom op extra tensor is not in pinned host memory");
+        const size_t base = ggml_vk_descriptor_offset(off, ctx->device->properties.limits.minStorageBufferOffsetAlignment, 1);
+        b[i] = vk_subbuffer{ buf, base, ggml_nbytes(t) + (off - base) };
+        push[op->push_size / 4 + i] = (uint32_t) (off - base);
     }
     const std::array<uint32_t, 3> el = { elements[0], elements[1], elements[2] };
     switch (n_bind) {
@@ -19740,6 +19767,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_register_custom") == 0) {
         return (void *) ggml_backend_vk_register_custom;
+    }
+    if (strcmp(name, "ggml_vk_host_malloc_uncached") == 0) {
+        return (void *) ggml_vk_host_malloc_uncached;
+    }
+    if (strcmp(name, "ggml_vk_host_free") == 0) {
+        return (void *) ggml_vk_host_free;
     }
     if (strcmp(name, "ggml_backend_vk_host_read_buffer_type") == 0) {
         return (void *) ggml_backend_vk_host_read_buffer_type;

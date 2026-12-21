@@ -326,6 +326,40 @@ void * ggml_vk_host_malloc(size_t size) {
     return buf->ptr;
 }
 
+// Host memory that device 0 reads and writes uncached, for words that a
+// running shader and the host both poll (VK_AMD_device_coherent_memory;
+// RADV shows it on RDNA4 with radv_device_coherent_memory=true).
+// nullptr when the device has no such memory type.
+void * ggml_vk_host_malloc_uncached(size_t size) {
+    ggml_vk_instance_init();
+    if (vk_instance.multi_device) {
+        return nullptr;
+    }
+    vk_device dev0 = ggml_vk_get_device(0);
+    const vk::MemoryPropertyFlags want = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent |
+        vk::MemoryPropertyFlagBits::eDeviceCoherentAMD | vk::MemoryPropertyFlagBits::eDeviceUncachedAMD;
+    vk_buffer buf;
+    try {
+        buf = ggml_vk_create_buffer(dev0, size, {want});
+    } catch (vk::SystemError&) {
+        return nullptr;
+    }
+    if (!buf || (buf->memory_property_flags & want) != want) {
+        if (buf) {
+            ggml_vk_destroy_buffer(buf);
+        }
+        return nullptr;
+    }
+    vk_host_allocation entry;
+    entry.base             = buf->ptr;
+    entry.size             = size;
+    entry.views[dev0->idx] = buf;
+
+    std::unique_lock<std::shared_mutex> guard(vk_instance.host_allocations_mutex);
+    vk_instance.host_allocations.push_back(std::move(entry));
+    return buf->ptr;
+}
+
 void ggml_vk_host_free(void * ptr) {
     if (ptr == nullptr) {
         return;
